@@ -21,7 +21,7 @@ A decisão de **gravar** é sempre do agente — hooks só injetam lembretes. Le
 
 ### Pré-requisitos
 
-- `jq` e `curl` instalados (no Windows: `winget install jqlang.jq`; Git Bash já traz curl)
+- `curl` instalado (Git Bash já traz). `jq` é opcional: se ausente, o `vbctl` baixa automaticamente uma cópia pinada (jq 1.8.2, sha256 verificado) para o data dir do plugin (`~/.zcode/cli/plugins/data/valorbrain/bin/`). Para instalar manualmente: `winget install jqlang.jq` (Windows) / `brew install jq` (macOS) / `apt install jq` (Linux)
 - `rsync` opcional — com fallback automático para `cp` (Windows Git Bash não tem rsync)
 - ZCode instalado (`~/.zcode/cli/`)
 - Um token ValorBrain `vbm_...` (obtenha no painel do ValorBrain)

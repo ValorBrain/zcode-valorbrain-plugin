@@ -1,0 +1,7 @@
+# Shell scripts must stay LF on every platform: CRLF breaks bash (shebang,
+# command parsing), and Windows checkouts with core.autocrlf=true would
+# otherwise rewrite them to CRLF and break hooks/vbctl silently.
+* text=auto
+*.sh    text eol=lf
+bin/*   text eol=lf
+hooks/* text eol=lf

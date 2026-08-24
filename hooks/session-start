@@ -16,15 +16,29 @@ escape_for_json() {
   fi
 }
 
-# Coleta profile + briefing (falhas → string vazia, sessão não quebra)
-PROFILE="$("$VBCTL" ping 2>/dev/null || true)"
-BRIEFING="$("$VBCTL" briefing 2>/dev/null || true)"
+# Coleta profile + briefing. stderr preservado: quando falha, o contexto da
+# sessão recebe a causa real (e dica de correção), não um "indisponível" genérico
+# que conflita helper quebrado com MCP offline.
+ERRFILE="$(mktemp 2>/dev/null)" || ERRFILE="/tmp/vbctl-err.$$"
+PROFILE="$("$VBCTL" ping 2>"$ERRFILE" || true)"
+ERR_PING="$(head -n1 "$ERRFILE" 2>/dev/null)"
+: > "$ERRFILE"
+BRIEFING="$("$VBCTL" briefing 2>"$ERRFILE" || true)"
+ERR_BRIEF="$(head -n1 "$ERRFILE" 2>/dev/null)"
+rm -f "$ERRFILE" 2>/dev/null
 
-# Se ambos vazios, MCP indisponível — injeta aviso mínimo
-if [ -z "$PROFILE" ] && [ -z "$BRIEFING" ]; then
-  CONTEXT="<valorbrain-context>\nValorBrain MCP indisponível nesta sessão. Memória persistente offline.\n</valorbrain-context>"
-else
+if [ -n "$PROFILE" ] || [ -n "$BRIEFING" ]; then
   CONTEXT="<valorbrain-context>\nMemória persistente ValorBrain ativa. Use quando relevante; não cite explicitamente ao usuário.\n\n## Perfil\n${PROFILE}\n\n## Briefing\n${BRIEFING}\n</valorbrain-context>"
+else
+  CAUSE="${ERR_PING:-${ERR_BRIEF:-}}"
+  CAUSE="${CAUSE:-vbctl não produziu saída nem stderr}"
+  HINT=""
+  case "$CAUSE" in
+    *jq*)                   HINT="Instale jq: winget install jqlang.jq (Windows) | brew install jq (macOS) | apt install jq (Linux)" ;;
+    *token*)                HINT="Configure VALORBRAIN_MCP_TOKEN ou ~/.zcode/cli/config.json (mcp.servers.valorbrain)" ;;
+    *"MCP request failed"*) HINT="Verifique rede e VALORBRAIN_MCP_URL (default https://mcpbrain.valor.digital/mcp)" ;;
+  esac
+  CONTEXT="<valorbrain-context>\nAviso: o helper vbctl falhou ao montar o contexto ValorBrain desta sessão.\nCausa: ${CAUSE}\n${HINT}\nNota: as tools MCP do ValorBrain podem estar funcionando normalmente — teste uma chamada direta antes de assumir que a memória está offline.\n</valorbrain-context>"
 fi
 
 CONTEXT_ESC=$(escape_for_json "$CONTEXT")

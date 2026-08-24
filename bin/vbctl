@@ -17,8 +17,8 @@ resolve_url() {
     [ -n "$val" ] && { printf '%s' "$val"; return; }
   fi
   # 3. ~/.zcode/cli/config.json (já existe hoje)
-  if [ -f "$ZCODE_CONFIG" ] && command -v jq >/dev/null 2>&1; then
-    local u; u=$(jq -r '.mcp.servers.valorbrain.url // empty' "$ZCODE_CONFIG" 2>/dev/null)
+  if [ -f "$ZCODE_CONFIG" ] && [ -n "${JQ:-}" ]; then
+    local u; u=$("${JQ}" -r '.mcp.servers.valorbrain.url // empty' "$ZCODE_CONFIG" 2>/dev/null)
     if [ -n "$u" ]; then printf '%s' "$u"; return; fi
   fi
   # 4. default
@@ -32,25 +32,92 @@ resolve_token() {
     local val; val=$(grep -E "^VALORBRAIN_MCP_TOKEN=" "$ce" 2>/dev/null | head -1 | cut -d= -f2-)
     [ -n "$val" ] && { printf '%s' "$val"; return; }
   fi
-  if [ -f "$ZCODE_CONFIG" ] && command -v jq >/dev/null 2>&1; then
-    local t; t=$(jq -r '.mcp.servers.valorbrain.headers.Authorization // empty' "$ZCODE_CONFIG" 2>/dev/null | sed 's/^Bearer //')
+  if [ -f "$ZCODE_CONFIG" ] && [ -n "${JQ:-}" ]; then
+    local t; t=$("${JQ}" -r '.mcp.servers.valorbrain.headers.Authorization // empty' "$ZCODE_CONFIG" 2>/dev/null | sed 's/^Bearer //')
     if [ -n "$t" ]; then printf '%s' "$t"; return; fi
   fi
   return 1
+}
+
+# ---------- jq bootstrap (PATH > vendored no data dir > download único verificado) ----------
+# O jq é dependência dura deste bridge. Para não quebrar silenciosamente em
+# máquinas sem jq (Git for Windows não o traz), resolvemos em 3 níveis:
+#   1. jq já no PATH
+#   2. cópia vendored em $VALORBRAIN_PLUGIN_DATA/bin/jq(.exe)
+#   3. download único da release oficial (versão pinada + sha256 hardcoded)
+JQ_VERSION="1.8.2"
+JQ_SHA256_windows_amd64="a6fc67fedaf9128a3309a1e2ebb8b986aeccf70122ee46d2cb4849e423f0c627"
+JQ_SHA256_linux_amd64="b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f"
+JQ_SHA256_linux_arm64="8b85c817833814ddca00a144c33705546355afccf0cf39b188f3cdb48b852309"
+JQ_SHA256_macos_amd64="e94b266e3c26690550006abe63152b782280f4e14374accdf04cbde844f00bc0"
+JQ_SHA256_macos_arm64="2d75340ba57a4b4b4c8708a21c2dc8e958a48aaa8bba13b27f77f6e4c0eca07e"
+JQ=""
+
+ensure_jq() {
+  # 1. PATH
+  if command -v jq >/dev/null 2>&1; then JQ="jq"; return 0; fi
+  # 2. vendored no data dir do plugin (bash/MSYS resolve "jq" -> jq.exe)
+  local vd="${VALORBRAIN_PLUGIN_DATA:-${HOME}/.zcode/cli/plugins/data/valorbrain}/bin"
+  if [ -f "${vd}/jq" ] || [ -f "${vd}/jq.exe" ]; then JQ="${vd}/jq"; return 0; fi
+  # 3. download único, verificado
+  command -v curl >/dev/null 2>&1 || { echo "vbctl: jq ausente e curl indisponível para baixá-lo" >&2; return 1; }
+  local os arch
+  case "${OSTYPE:-}" in
+    msys*|cygwin*) os="windows" ;;
+    darwin*)       os="macos" ;;
+    linux*)        os="linux" ;;
+    *) echo "vbctl: SO não suportado para download de jq (OSTYPE=${OSTYPE:-unset})" >&2; return 1 ;;
+  esac
+  case "$(uname -m 2>/dev/null)" in
+    x86_64|amd64|AMD64) arch="amd64" ;;
+    aarch64|arm64)      arch="arm64" ;;
+    *) echo "vbctl: arquitetura não suportada para download de jq ($(uname -m 2>/dev/null))" >&2; return 1 ;;
+  esac
+  local var="JQ_SHA256_${os}_${arch}"
+  local sum="${!var:-}"
+  if [ -z "$sum" ]; then
+    echo "vbctl: sem build pinada de jq ${JQ_VERSION} para ${os}-${arch}; instale jq manualmente (winget install jqlang.jq | brew install jq | apt install jq)" >&2
+    return 1
+  fi
+  local hasher
+  if command -v sha256sum >/dev/null 2>&1; then hasher="sha256sum"
+  elif command -v shasum >/dev/null 2>&1; then hasher="shasum -a 256"
+  else echo "vbctl: sem sha256sum/shasum para verificar o download de jq" >&2; return 1; fi
+  local ext=""; [ "$os" = "windows" ] && ext=".exe"
+  local asset="jq-${os}-${arch}${ext}"
+  local url="https://github.com/jqlang/jq/releases/download/jq-${JQ_VERSION}/${asset}"
+  mkdir -p "$vd" || { echo "vbctl: não foi possível criar ${vd}" >&2; return 1; }
+  local tmp; tmp=$(mktemp) || { echo "vbctl: mktemp failed" >&2; return 1; }
+  if ! curl -sfL --max-time 30 -o "$tmp" "$url"; then
+    rm -f "$tmp"
+    echo "vbctl: falha ao baixar jq ${JQ_VERSION} (${os}-${arch}) de ${url}" >&2
+    return 1
+  fi
+  local got; got=$($hasher "$tmp" | awk '{print $1}')
+  if [ "$got" != "$sum" ]; then
+    rm -f "$tmp"
+    echo "vbctl: sha256 mismatch no download de jq (esperado ${sum}, obtido ${got})" >&2
+    return 1
+  fi
+  mv -f "$tmp" "${vd}/jq${ext}"
+  chmod +x "${vd}/jq${ext}" 2>/dev/null || true
+  JQ="${vd}/jq"
+  echo "vbctl: jq ${JQ_VERSION} instalado em ${vd}/jq${ext} (download único, sha256 verificado)" >&2
+  return 0
 }
 
 # ---------- Chamada MCP genérica (stateless, single POST) ----------
 # $1 = tool name, $2 = JSON arguments string
 mcp_call() {
   command -v curl >/dev/null 2>&1 || { echo "vbctl: curl not found" >&2; return 1; }
-  command -v jq   >/dev/null 2>&1 || { echo "vbctl: jq not found" >&2; return 1; }
+  ensure_jq || { echo "vbctl: jq unavailable" >&2; return 1; }
   local tool="$1" args="${2:-{\}}"
   local url token
   url=$(resolve_url) || { echo "vbctl: no URL resolved" >&2; return 1; }
   token=$(resolve_token) || { echo "vbctl: no token resolved (set VALORBRAIN_MCP_TOKEN or configure ~/.zcode/cli/config.json)" >&2; return 1; }
 
   local payload
-  payload=$(jq -nc --arg t "$tool" --argjson a "$args" \
+  payload=$("${JQ}" -nc --arg t "$tool" --argjson a "$args" \
     '{jsonrpc:"2.0",id:1,method:"tools/call",params:{name:$t,arguments:$a}}')
 
   # Auth header via temp file. Process substitution -K <(...) breaks on
@@ -68,15 +135,15 @@ mcp_call() {
   rm -f "$auth_cfg"
 
   # Extrai .result.content[0].text ; se erro RPC, loga e falha
-  if echo "$resp" | jq -e '.error' >/dev/null 2>&1; then
-    echo "vbctl: RPC error: $(echo "$resp" | jq -rc '.error.message')" >&2
+  if echo "$resp" | "${JQ}" -e '.error' >/dev/null 2>&1; then
+    echo "vbctl: RPC error: $(echo "$resp" | "${JQ}" -rc '.error.message')" >&2
     return 1
   fi
-  echo "$resp" | jq -r '.result.content[0].text // empty'
+  echo "$resp" | "${JQ}" -r '.result.content[0].text // empty'
 }
 
 # ---------- JSON escape para injection-safe args ----------
-json_str() { printf '%s' "$1" | jq -Rc .; }
+json_str() { ensure_jq >/dev/null 2>&1 || return 1; printf '%s' "$1" | "${JQ}" -Rc .; }
 
 # ---------- Subcomandos ----------
 cmd_ping() {
